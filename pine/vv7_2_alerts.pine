@@ -1,0 +1,155 @@
+// © Camilla Bontogon — XAU/USD H1 vv7.2 alerter
+// Strategy: SELLS only + trend@BO=sideways (ADX≤25) + body<1000 pips
+// Alert format: "vv7.2 SELL 4520.10 TP 4516.10 SL 4540.10 h=15"
+//
+// vv7.2 7yr backtest: 369 trades · 84.8% WR · +$1,320 · ~50 trades/year (~4/month)
+// First profitable sell strategy on 7yr. Companion to vv6.0 (buys).
+//
+// Filters:
+//   1. Sells only — long BOs are ignored (a tiny gray ▲ marks them informationally)
+//   2. ADX(14) ≤ 25 on the BO bar — avoid chasing active down-momentum
+//   3. BO candle body < 1000 pips ($10) — skip exhaustion/news candles
+
+//@version=5
+indicator("S1 vv7.2 — XAU/USD H1 Sell Alerts", overlay=true, max_lines_count=20, max_labels_count=30)
+
+// ════════════════════════════════════════════════════════════════════
+// CONSTANTS
+// ════════════════════════════════════════════════════════════════════
+TP_PRICE_DIST     = 4.00      // 400 pips × $0.01/pip
+SL_PRICE_DIST     = 20.00     // 2000 pips × $0.01/pip
+ADX_LEN           = 14        // Wilder DMI/ADX period
+ADX_TREND_MIN     = 25        // ADX ≤ this = "sideways"
+BODY_CAP_PRICE    = 10.00     // 1000 pips × $0.01/pip
+TINY_BODY         = 0.005     // skip dead H1 candles
+
+// ════════════════════════════════════════════════════════════════════
+// 1. ADX(14) on H1 — for the trend@BO=sideways check
+// ════════════════════════════════════════════════════════════════════
+[plusDI, minusDI, adxVal] = ta.dmi(ADX_LEN, ADX_LEN)
+// trend@BO label: sideways (ADX≤25), up (ADX>25 & +DI>−DI), down (ADX>25 & −DI>+DI)
+trendAtBO = adxVal <= ADX_TREND_MIN ? "sideways" : (plusDI > minusDI ? "up" : "down")
+
+// ════════════════════════════════════════════════════════════════════
+// 2. PREV-DAY H1 BODY EXTREMES (intraday body high/low across all H1 bars)
+// ════════════════════════════════════════════════════════════════════
+isNewDay = ta.change(time("D")) != 0
+var float runningBodyHigh = na
+var float runningBodyLow  = na
+var float prevDayBodyHigh = na
+var float prevDayBodyLow  = na
+var float today00BodyHigh = na
+var float today00BodyLow  = na
+
+barBodyHigh = math.max(open, close)
+barBodyLow  = math.min(open, close)
+
+if isNewDay
+    prevDayBodyHigh := runningBodyHigh
+    prevDayBodyLow  := runningBodyLow
+    runningBodyHigh := barBodyHigh
+    runningBodyLow  := barBodyLow
+    today00BodyHigh := barBodyHigh
+    today00BodyLow  := barBodyLow
+else
+    runningBodyHigh := na(runningBodyHigh) ? barBodyHigh : math.max(runningBodyHigh, barBodyHigh)
+    runningBodyLow  := na(runningBodyLow)  ? barBodyLow  : math.min(runningBodyLow,  barBodyLow)
+
+resistance = math.max(nz(prevDayBodyHigh, barBodyHigh), nz(today00BodyHigh, barBodyHigh))
+support    = math.min(nz(prevDayBodyLow,  barBodyLow),  nz(today00BodyLow,  barBodyLow))
+
+// ════════════════════════════════════════════════════════════════════
+// 3. DAILY TRADE BUDGET (max 1 sell per day — buys filtered out)
+// ════════════════════════════════════════════════════════════════════
+var int seenShortAttempt = 0   // counts short BOs (even if filtered) — keeps "first attempt" semantics
+if isNewDay
+    seenShortAttempt := 0
+
+// ════════════════════════════════════════════════════════════════════
+// 4. BO DETECTION  (body-midpoint past prev-day body H/L)
+// ════════════════════════════════════════════════════════════════════
+bHigh = math.max(open, close)
+bLow  = math.min(open, close)
+bodyLen = bHigh - bLow
+
+mid = (bHigh + bLow) / 2
+boDir = ""
+if bodyLen >= TINY_BODY
+    if mid > resistance
+        boDir := "long"
+    else if mid < support
+        boDir := "short"
+
+// Body in pips (price units → pips: ×100 for XAU since 1 pip = $0.01)
+boBodyPips = math.abs(close - open) / 0.01
+
+// ════════════════════════════════════════════════════════════════════
+// 5. APPLY VV7.2 FILTERS  (sells + trend@BO=sideways + body<1000)
+// ════════════════════════════════════════════════════════════════════
+isShort       = boDir == "short"
+trendSideways = trendAtBO == "sideways"
+bodyOk        = boBodyPips < 1000
+budgetOk      = seenShortAttempt < 1   // only first short attempt counts
+
+allFiltersPass = isShort and trendSideways and bodyOk and budgetOk
+
+// Track any short BO attempt (consumes daily budget even if filters fail)
+if barstate.isconfirmed and isShort and budgetOk
+    seenShortAttempt := 1
+
+// ════════════════════════════════════════════════════════════════════
+// 6. ENTRY / TP / SL  (SELL: entry = current close ~ next bar open)
+// ════════════════════════════════════════════════════════════════════
+entryPrice = close
+tpPrice    = entryPrice - TP_PRICE_DIST    // sell target = lower
+slPrice    = entryPrice + SL_PRICE_DIST    // sell stop   = higher
+
+// ════════════════════════════════════════════════════════════════════
+// 7. FIRE ALERT
+// ════════════════════════════════════════════════════════════════════
+signalSell = barstate.isconfirmed and allFiltersPass
+
+fmtPrice(p) => str.tostring(p, format.mintick)
+boHourUtc  = hour(time, "UTC")
+
+if signalSell
+    msg = "vv7.2 SELL " + fmtPrice(entryPrice) + " TP " + fmtPrice(tpPrice) + " SL " + fmtPrice(slPrice) + " h=" + str.tostring(boHourUtc)
+    alert(msg, alert.freq_once_per_bar_close)
+
+// ════════════════════════════════════════════════════════════════════
+// 8. VISUAL: S/R lines + signal markers + filter-fail icons
+// ════════════════════════════════════════════════════════════════════
+plot(resistance, "Resistance (prev-day body high)", color=color.new(color.red,  60), linewidth=1)
+plot(support,    "Support (prev-day body low)",     color=color.new(color.green,60), linewidth=1)
+
+// Confirmed sell signal (alert fires)
+plotshape(signalSell, title="SELL signal", location=location.abovebar, style=shape.triangledown, color=color.red, size=size.small)
+
+// Informational: short BO that was filtered out (trend or body fail)
+shortFilteredTrend = barstate.isconfirmed and isShort and not trendSideways
+shortFilteredBody  = barstate.isconfirmed and isShort and trendSideways and not bodyOk
+plotshape(shortFilteredTrend, title="(short skipped — trend@BO≠sideways)", location=location.abovebar, style=shape.triangledown, color=color.new(color.orange, 60), size=size.tiny)
+plotshape(shortFilteredBody,  title="(short skipped — body≥1000)",         location=location.abovebar, style=shape.triangledown, color=color.new(color.gray, 60),   size=size.tiny)
+
+// Long BO seen (informational — vv7.2 ignores buys)
+plotshape(barstate.isconfirmed and boDir == "long", title="(long BO seen — buys ignored)", location=location.belowbar, style=shape.triangleup, color=color.new(color.gray, 70), size=size.tiny)
+
+// ════════════════════════════════════════════════════════════════════
+// 9. STATUS TABLE (top-right)
+// ════════════════════════════════════════════════════════════════════
+var table statusTable = table.new(position.top_right, 2, 7, bgcolor=color.new(color.black, 80), border_width=1)
+if barstate.islast
+    table.cell(statusTable, 0, 0, "vv7.2",         text_color=color.white, bgcolor=color.new(color.maroon, 50))
+    table.cell(statusTable, 1, 0, "Sells only",    text_color=color.white, bgcolor=color.new(color.maroon, 50))
+    table.cell(statusTable, 0, 1, "ADX(14)",       text_color=color.gray)
+    table.cell(statusTable, 1, 1, str.tostring(adxVal, "0.0"), text_color = trendSideways ? color.lime : color.orange)
+    table.cell(statusTable, 0, 2, "trend@now",     text_color=color.gray)
+    table.cell(statusTable, 1, 2, trendAtBO,       text_color = trendSideways ? color.lime : color.orange)
+    table.cell(statusTable, 0, 3, "+DI / −DI",     text_color=color.gray)
+    table.cell(statusTable, 1, 3, str.tostring(plusDI, "0.0") + " / " + str.tostring(minusDI, "0.0"), text_color=color.white)
+    table.cell(statusTable, 0, 4, "Resistance",    text_color=color.gray)
+    table.cell(statusTable, 1, 4, fmtPrice(resistance), text_color=color.red)
+    table.cell(statusTable, 0, 5, "Support",       text_color=color.gray)
+    table.cell(statusTable, 1, 5, fmtPrice(support),    text_color=color.green)
+    table.cell(statusTable, 0, 6, "Sell budget",   text_color=color.gray)
+    table.cell(statusTable, 1, 6, str.tostring(seenShortAttempt) + "/1", text_color=color.white)

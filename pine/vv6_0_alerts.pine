@@ -1,0 +1,187 @@
+// © Camilla Bontogon — XAU/USD H1 vv6.0 alerter
+// Strategy: DST ∈ {2,3,4} + buys only (ATR20×0.75 adaptive classifier)
+// Alert format: "vv6.0 BUY 2503.45 TP 2543.45 SL 2483.45 h=13"
+//
+// vv6.0 7yr backtest: 415 trades · 85.5% WR · +$2,200 · ~56 trades/year (~5/month)
+// Buys only — sells lose at every DST bucket under the corrected classifier.
+
+//@version=5
+indicator("S1 vv6.0 — XAU/USD H1 Alerts (ATR-adaptive)", overlay=true, max_lines_count=20, max_labels_count=30)
+
+// ════════════════════════════════════════════════════════════════════
+// CONSTANTS
+// ════════════════════════════════════════════════════════════════════
+TP_PRICE_DIST = 4.00      // 400 pips × $0.01/pip
+SL_PRICE_DIST = 20.00     // 2000 pips × $0.01/pip
+ATR_MULT      = 0.75      // body must exceed ATR_MULT × ATR20 of body sizes
+ATR_WINDOW    = 20        // rolling window for body-ATR
+TINY_BODY     = 0.005     // skip dead H1 candles
+
+// ════════════════════════════════════════════════════════════════════
+// 1. DAILY ATR-ADAPTIVE BODY CLASSIFIER  (label up/down/sideways per day)
+// ════════════════════════════════════════════════════════════════════
+// On the daily timeframe, compute:
+//   body_pct       = (close - open) / open
+//   atr20_body     = SMA(|body_pct|, 20)
+//   threshold      = ATR_MULT × atr20_body
+//   label          = up if body_pct > threshold, down if < -threshold, else sideways
+//
+// We fetch these via request.security for d-1 through d-10.
+
+// Function to compute label given body% and ATR-threshold
+get_daily_label() =>
+    body_pct = (close - open) / open
+    atr20    = ta.sma(math.abs(body_pct), ATR_WINDOW)
+    threshold = ATR_MULT * atr20
+    body_pct > threshold ? "up" : body_pct < -threshold ? "down" : "sideways"
+
+// Fetch the daily label for d-1 .. d-10 (one bar back = yesterday on the daily TF)
+d1L  = request.security(syminfo.tickerid, "D", get_daily_label()[1],  lookahead = barmerge.lookahead_off)
+d2L  = request.security(syminfo.tickerid, "D", get_daily_label()[2],  lookahead = barmerge.lookahead_off)
+d3L  = request.security(syminfo.tickerid, "D", get_daily_label()[3],  lookahead = barmerge.lookahead_off)
+d4L  = request.security(syminfo.tickerid, "D", get_daily_label()[4],  lookahead = barmerge.lookahead_off)
+d5L  = request.security(syminfo.tickerid, "D", get_daily_label()[5],  lookahead = barmerge.lookahead_off)
+d6L  = request.security(syminfo.tickerid, "D", get_daily_label()[6],  lookahead = barmerge.lookahead_off)
+d7L  = request.security(syminfo.tickerid, "D", get_daily_label()[7],  lookahead = barmerge.lookahead_off)
+d8L  = request.security(syminfo.tickerid, "D", get_daily_label()[8],  lookahead = barmerge.lookahead_off)
+d9L  = request.security(syminfo.tickerid, "D", get_daily_label()[9],  lookahead = barmerge.lookahead_off)
+d10L = request.security(syminfo.tickerid, "D", get_daily_label()[10], lookahead = barmerge.lookahead_off)
+
+// ════════════════════════════════════════════════════════════════════
+// 2. DST (days since last trending day)
+// ════════════════════════════════════════════════════════════════════
+dst =
+   d1L  != "sideways" ? 1  :
+   d2L  != "sideways" ? 2  :
+   d3L  != "sideways" ? 3  :
+   d4L  != "sideways" ? 4  :
+   d5L  != "sideways" ? 5  :
+   d6L  != "sideways" ? 6  :
+   d7L  != "sideways" ? 7  :
+   d8L  != "sideways" ? 8  :
+   d9L  != "sideways" ? 9  :
+   d10L != "sideways" ? 10 : 0
+
+lastTrendDir =
+   d1L  != "sideways" ? d1L  :
+   d2L  != "sideways" ? d2L  :
+   d3L  != "sideways" ? d3L  :
+   d4L  != "sideways" ? d4L  :
+   d5L  != "sideways" ? d5L  :
+   d6L  != "sideways" ? d6L  :
+   d7L  != "sideways" ? d7L  :
+   d8L  != "sideways" ? d8L  :
+   d9L  != "sideways" ? d9L  :
+   d10L != "sideways" ? d10L : "(none)"
+
+// ════════════════════════════════════════════════════════════════════
+// 3. PREV-DAY H1 BODY EXTREMES (intraday body high/low across all H1 bars)
+// ════════════════════════════════════════════════════════════════════
+isNewDay = ta.change(time("D")) != 0
+var float runningBodyHigh = na
+var float runningBodyLow  = na
+var float prevDayBodyHigh = na
+var float prevDayBodyLow  = na
+var float today00BodyHigh = na
+var float today00BodyLow  = na
+
+barBodyHigh = math.max(open, close)
+barBodyLow  = math.min(open, close)
+
+if isNewDay
+    prevDayBodyHigh := runningBodyHigh
+    prevDayBodyLow  := runningBodyLow
+    runningBodyHigh := barBodyHigh
+    runningBodyLow  := barBodyLow
+    today00BodyHigh := barBodyHigh
+    today00BodyLow  := barBodyLow
+else
+    runningBodyHigh := na(runningBodyHigh) ? barBodyHigh : math.max(runningBodyHigh, barBodyHigh)
+    runningBodyLow  := na(runningBodyLow)  ? barBodyLow  : math.min(runningBodyLow,  barBodyLow)
+
+resistance = math.max(nz(prevDayBodyHigh, barBodyHigh), nz(today00BodyHigh, barBodyHigh))
+support    = math.min(nz(prevDayBodyLow,  barBodyLow),  nz(today00BodyLow,  barBodyLow))
+
+// ════════════════════════════════════════════════════════════════════
+// 4. DAILY TRADE BUDGET (max 1 buy per day — sells filtered out)
+// ════════════════════════════════════════════════════════════════════
+var int  boCount = 0
+if isNewDay
+    boCount := 0
+
+// ════════════════════════════════════════════════════════════════════
+// 5. BO DETECTION  (body-midpoint past prev-day body H/L)
+// ════════════════════════════════════════════════════════════════════
+bHigh = math.max(open, close)
+bLow  = math.min(open, close)
+bodyLen = bHigh - bLow
+
+mid = (bHigh + bLow) / 2
+boDir = ""
+if bodyLen >= TINY_BODY
+    if mid > resistance
+        boDir := "long"
+    else if mid < support
+        boDir := "short"
+
+// ════════════════════════════════════════════════════════════════════
+// 6. APPLY VV6.0 FILTERS  (DST ∈ {2,3,4}  AND  buys only)
+// ════════════════════════════════════════════════════════════════════
+dstOk     = dst == 2 or dst == 3 or dst == 4
+dirOk     = boDir == "long"            // buys only
+budgetOk  = boCount < 1                 // max 1 buy per day
+
+allFiltersPass = boDir == "long" and dstOk and budgetOk
+
+// ════════════════════════════════════════════════════════════════════
+// 7. ENTRY / TP / SL  (entry = next bar's open ≈ current close)
+// ════════════════════════════════════════════════════════════════════
+entryPrice = close
+tpPrice    = entryPrice + TP_PRICE_DIST
+slPrice    = entryPrice - SL_PRICE_DIST
+
+// ════════════════════════════════════════════════════════════════════
+// 8. FIRE ALERT
+// ════════════════════════════════════════════════════════════════════
+signalBuy = barstate.isconfirmed and allFiltersPass
+
+if signalBuy
+    boCount := boCount + 1
+
+fmtPrice(p) => str.tostring(p, format.mintick)
+boHourUtc  = hour(time, "UTC")
+
+if signalBuy
+    msg = "vv6.0 BUY " + fmtPrice(entryPrice) + " TP " + fmtPrice(tpPrice) + " SL " + fmtPrice(slPrice) + " h=" + str.tostring(boHourUtc)
+    alert(msg, alert.freq_once_per_bar_close)
+
+// ════════════════════════════════════════════════════════════════════
+// 9. VISUAL: S/R lines + signal markers
+// ════════════════════════════════════════════════════════════════════
+plot(resistance, "Resistance (prev-day body high)", color=color.new(color.red,  60), linewidth=1)
+plot(support,    "Support (prev-day body low)",     color=color.new(color.green,60), linewidth=1)
+plotshape(signalBuy, title="BUY signal", location=location.belowbar, style=shape.triangleup, color=color.green, size=size.small)
+
+// Short BO detection that didn't fire (informational triangle in gray)
+shortSeen = barstate.isconfirmed and boDir == "short" and dstOk
+plotshape(shortSeen, title="(short BO skipped — buys only)", location=location.abovebar, style=shape.triangledown, color=color.new(color.gray, 50), size=size.tiny)
+
+// ════════════════════════════════════════════════════════════════════
+// 10. STATUS TABLE (top-right)
+// ════════════════════════════════════════════════════════════════════
+var table statusTable = table.new(position.top_right, 2, 7, bgcolor=color.new(color.black, 80), border_width=1)
+if barstate.islast
+    table.cell(statusTable, 0, 0, "vv6.0",         text_color=color.white, bgcolor=color.new(color.purple, 50))
+    table.cell(statusTable, 1, 0, "ATR-adaptive",  text_color=color.white, bgcolor=color.new(color.purple, 50))
+    table.cell(statusTable, 0, 1, "DST",           text_color=color.gray)
+    table.cell(statusTable, 1, 1, str.tostring(dst), text_color = dstOk ? color.lime : color.orange)
+    table.cell(statusTable, 0, 2, "last_trend_dir",text_color=color.gray)
+    table.cell(statusTable, 1, 2, lastTrendDir,    text_color=color.white)
+    table.cell(statusTable, 0, 3, "direction",     text_color=color.gray)
+    table.cell(statusTable, 1, 3, "buys only",     text_color=color.aqua)
+    table.cell(statusTable, 0, 4, "Resistance",    text_color=color.gray)
+    table.cell(statusTable, 1, 4, fmtPrice(resistance), text_color=color.red)
+    table.cell(statusTable, 0, 5, "Support",       text_color=color.gray)
+    table.cell(statusTable, 1, 5, fmtPrice(support),    text_color=color.green)
+    table.cell(statusTable, 0, 6, "Day buy count", text_color=color.gray)
+    table.cell(statusTable, 1, 6, str.tostring(boCount) + "/1", text_color=color.white)

@@ -1,0 +1,14 @@
+// Test alert — verifies push notification delivery to mobile.
+// Fires ONE alert on the next closed bar after you create the alert.
+// Use on any chart, any timeframe (1-minute recommended for fastest test).
+
+//@version=5
+indicator("Mobile alert test", overlay=true)
+
+// Fire an alert on every confirmed bar (for testing only — remove after verification)
+if barstate.isconfirmed
+    msg = "vv8.0 BUY 2503.45 TP 2543.45 SL 2483.45 h=13"
+    alert(msg, alert.freq_once_per_bar_close)
+
+// Visual confirmation
+plotshape(barstate.isconfirmed, title="Test fire", location=location.bottom, color=color.yellow, size=size.tiny)

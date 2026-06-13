@@ -1,0 +1,270 @@
+/**
+ * S1 v13.0 — v1.0 + skip Week 1 (DoM ≤ 7).
+ *
+ * Skips all trades whose calendar date falls in the first 7 days of any
+ * month. Day-of-month analysis on v1.0 showed Week 1 was the worst stretch:
+ *   • W1 (DoM 1-7):  76.3% WR, -$2,560
+ *   • W2 (8-14):     86.8% WR, +$1,280
+ *   • W3 (15-21):    83.4% WR, +$40
+ *   • W4 (22-28):    83.6% WR, +$80
+ *   • W5 (29-31):    86.3% WR, +$360
+ *
+ * Hypothesis: macro release clustering (NFP, ISM, ADP) in early-month creates
+ * noise-driven breakouts that hurt the strategy. Skipping Week 1 should
+ * remove most of v1.0's -$800 loss and turn it positive.
+ *
+ * Original v1.0 documentation follows:
+ * ─────────────────────────────────────────────────────────
+ * S1 v1.0 — Previous-day body high/low breakout (XAU/USD H1).
+ *
+ * Rules
+ * ─────
+ * • Levels: from prev trading day's 00:00 candle through current day's 00:00
+ *   candle (inclusive). Body only (max/min of open/close) — no wicks.
+ * • BO:    a closed H1 candle whose body midpoint is beyond the level
+ *          (= more than 50% of body past resistance/support).
+ * • Entry: open of next H1 candle.
+ * • Exits: TP=400 pips, SL=2000 pips (1 pip = $0.01 for XAU/USD on MT4).
+ * • Daily limits: max 2 trades — one buy (resistance BO) + one sell (support BO).
+ * • Filters: none.
+ *
+ * CLI flags
+ * ─────────
+ *   --version v1.0    →  append a row to strategy_log.csv when set
+ *   --note  "..."     →  text for the changed_from_previous column
+ */
+import { writeFileSync } from 'fs';
+import { fileURLToPath } from 'url';
+import { dirname, join } from 'path';
+import { loadOhlcvCsv, groupByTradingDay, isWeekday, utcDate, dow, utcHour } from '../lib/data.mjs';
+
+const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+import { computeDMI }                                                        from '../lib/dmi.mjs';
+import { simulateTrade }                                                     from '../lib/simulator.mjs';
+import { newStats, recordTrade, summarise, printSummary, appendStrategyLog, snapshotTradesCsv } from '../lib/summary.mjs';
+
+// ── Strategy constants ──────────────────────────────────────────────────────
+const META = {
+  version:               null,            // set via --version flag
+  strategy_id:           'S1',
+  description:           'v1.0 + skip Week 1 (DoM ≤ 7). Same BO/entry/SL/TP rules as v1.0; just skips any day whose calendar date is the 1st through 7th of the month.',
+  changed_from_previous: 'added day-of-month filter: skip DoM 1-7 (Week 1)',
+  adx_filter:            'none',
+  di_filter:             'none',
+  trend_filter:          'none',
+  direction_filter:      'both',
+  notes:                 'Week 1 was -$2560 in v1.0 (76.3% WR); skipping it should turn v1.0 positive'
+};
+
+const SKIP_DOM_MAX = 7;   // skip if calendar day-of-month is ≤ this
+
+const TP_PIPS = 400;
+const SL_PIPS = 2000;
+const PIP     = 0.01;
+const TP_MOVE = TP_PIPS * PIP;
+const SL_MOVE = SL_PIPS * PIP;
+
+const ADX_TREND_MIN = 25;
+const CSV_DATA_PATH  = join(PROJECT_ROOT, 'OANDA_XAUUSD, 60.csv');
+const BT_START       = '2023-05-01';
+const BT_END         = '2026-05-22';
+const OUT_CSV_PATH   = join(PROJECT_ROOT, 's1_backtest.csv');
+const STRAT_LOG_PATH = join(PROJECT_ROOT, 'strategy_log.csv');
+
+// USD values at 0.1 lot for XAU/USD MT4 (1 lot = 100 oz × $0.01/pip = $1/pip per lot)
+const TP_USD = TP_PIPS * 0.10;    // $40
+const SL_USD = SL_PIPS * 0.10;    // $200
+
+// ── Parse CLI flags ─────────────────────────────────────────────────────────
+const argv = process.argv.slice(2);
+const flag = name => {
+  const i = argv.indexOf('--' + name);
+  return i >= 0 ? argv[i + 1] : null;
+};
+META.version = flag('version');
+const noteArg = flag('note');
+if (noteArg) META.changed_from_previous = noteArg;
+const LOG_THIS_RUN = !!META.version;
+
+// ── 1. Load data ────────────────────────────────────────────────────────────
+console.log(`Loading OHLCV from ${CSV_DATA_PATH}`);
+const t0 = Date.now();
+const bars = loadOhlcvCsv(CSV_DATA_PATH);
+console.log(`Parsed ${bars.length} bars in ${Date.now() - t0} ms`);
+console.log(`Range: ${utcDate(bars[0].time)} → ${utcDate(bars[bars.length-1].time)}`);
+
+// ── 2. Group by trading day; compute DMI on the full series ─────────────────
+const dayMap   = groupByTradingDay(bars);
+const allDates = [...dayMap.keys()].sort();
+const btDates  = allDates.filter(d => d >= BT_START && d <= BT_END && isWeekday(d));
+console.log(`Backtest days: ${btDates.length}\n`);
+
+const { adx, plusDI, minusDI } = computeDMI(bars, 14);
+const adxAt    = i => adx[i] != null ? Math.round(adx[i] * 10) / 10 : '';
+const diAt     = i => (plusDI[i] == null || minusDI[i] == null) ? '' : (plusDI[i] >= minusDI[i] ? '+' : '-');
+const trendAt  = i => {
+  if (adx[i] == null) return '';
+  if (adx[i] <= ADX_TREND_MIN) return 'sideways';
+  return plusDI[i] > minusDI[i] ? 'up' : 'down';
+};
+
+// ── 3. Main backtest ────────────────────────────────────────────────────────
+const stats   = newStats();
+const csvRows = [
+  ['date','day_of_week','d-2_trend','d-1_trend','recent_regime','days_since_trend','trend','adx','di_dir','trade','hour_of_bo','bo_body_pips','duration_hours','reversal_pips','result'].join(',')
+];
+
+// End-of-day trend for any past date — uses last H1 candle of that day
+function eodTrend(date) {
+  if (!date) return '';
+  const dBars = dayMap.get(date);
+  if (!dBars || dBars.length === 0) return '';
+  const lastBar = dBars[dBars.length - 1];
+  const i = bars.findIndex(b => b.time === lastBar.time);
+  return trendAt(i);
+}
+
+// 5-day regime classifier — looks at the trend labels of d-1 through d-5.
+//   trending_up:   ≥3 of 5 are 'up' AND ≤1 is 'down'
+//   trending_down: ≥3 of 5 are 'down' AND ≤1 is 'up'
+//   range_bound:   ≥3 of 5 are 'sideways'
+//   mixed:         everything else (incl. flip-flops, recent reversals)
+function recentRegime(prevIdx) {
+  const trends = [];
+  for (let k = 1; k <= 5; k++) {
+    const date = allDates[prevIdx - (k - 1)];
+    if (!date) break;
+    trends.push(eodTrend(date));
+  }
+  if (trends.length < 5) return ''; // not enough history
+  const up   = trends.filter(t => t === 'up').length;
+  const dn   = trends.filter(t => t === 'down').length;
+  const side = trends.filter(t => t === 'sideways').length;
+  if (up >= 3 && dn <= 1) return 'trending_up';
+  if (dn >= 3 && up <= 1) return 'trending_down';
+  if (side >= 3)          return 'range_bound';
+  return 'mixed';
+}
+
+// Days since the last non-sideways trend. 1 = d-1 was trending,
+// 2 = d-1 sideways but d-2 trending, etc. '' if no trending day found in last 10.
+function daysSinceTrend(prevIdx) {
+  for (let k = 1; k <= 10; k++) {
+    const date = allDates[prevIdx - (k - 1)];
+    if (!date) return '';
+    const t = eodTrend(date);
+    if (t === 'up' || t === 'down') return k;
+  }
+  return ''; // no trending day in last 10
+}
+
+for (const day of btDates) {
+  // ── v13.0 filter: skip first 7 days of the month ────────────────────────
+  // day format is 'YYYY-MM-DD'; characters at index 8-10 are the day-of-month.
+  if (Number(day.slice(8, 10)) <= SKIP_DOM_MAX) continue;
+
+  const prevIdx = allDates.indexOf(day) - 1;
+  if (prevIdx < 0) continue;
+  const prevBars  = dayMap.get(allDates[prevIdx]) || [];
+  const todayBars = dayMap.get(day) || [];
+  if (!prevBars.length || !todayBars.length) continue;
+
+  // D-1 and D-2 end-of-day trends (computed once per day)
+  const dMinus1Trend = eodTrend(allDates[prevIdx]);
+  const dMinus2Trend = eodTrend(allDates[prevIdx - 1]);
+  const regime       = recentRegime(prevIdx);
+  const daysSince    = daysSinceTrend(prevIdx);
+
+  // Levels: prev day bars + today's 00:00 candle, body extremes only
+  const todayMidnight = todayBars.find(b => utcHour(b.time) === 0);
+  const levelBars     = todayMidnight ? [...prevBars, todayMidnight] : prevBars;
+  const res = Math.max(...levelBars.map(b => Math.max(b.open, b.close)));
+  const sup = Math.min(...levelBars.map(b => Math.min(b.open, b.close)));
+
+  let boCount = 0;
+  let firstDir = null;
+  let dayHadBO = false;
+
+  for (let i = 0; i < todayBars.length; i++) {
+    const bar   = todayBars[i];
+    const bHigh = Math.max(bar.open, bar.close);
+    const bLow  = Math.min(bar.open, bar.close);
+    if (bHigh - bLow < 0.005) continue;
+
+    const mid = (bHigh + bLow) / 2;
+    let dir = null;
+    if (mid > res) dir = 'long';
+    else if (mid < sup) dir = 'short';
+    if (!dir) continue;
+
+    if (boCount >= 2) break;
+    if (boCount === 1 && dir === firstDir) continue;
+
+    boCount++;
+    dayHadBO = true;
+    if (boCount === 1) firstDir = dir;
+
+    const hourOfBO   = utcHour(bar.time);
+    const globalIdx  = bars.findIndex(b => b.time === bar.time);
+    const entryGIdx  = globalIdx + 1;
+    if (entryGIdx >= bars.length) continue;
+
+    const entryBar   = bars[entryGIdx];
+    const entryPrice = entryBar.open;
+    const sim = simulateTrade(bars, entryGIdx, dir, entryPrice, TP_MOVE, SL_MOVE, PIP);
+
+    const tradeSide = dir === 'long' ? 'buy' : 'sell';
+    recordTrade(stats, tradeSide, sim.result);
+
+    const boBodyPips = Math.round(Math.abs(bar.close - bar.open) / PIP);
+    csvRows.push([day, dow(day), dMinus2Trend, dMinus1Trend, regime, daysSince,
+                  trendAt(globalIdx), adxAt(globalIdx), diAt(globalIdx),
+                  tradeSide, hourOfBO, boBodyPips, sim.duration_bars, sim.reversal_pips, sim.result].join(','));
+  }
+
+  if (!dayHadBO) {
+    const lastBar       = todayBars[todayBars.length - 1];
+    const lastGlobalIdx = bars.findIndex(b => b.time === lastBar.time);
+    csvRows.push([day, dow(day), dMinus2Trend, dMinus1Trend, regime, daysSince,
+                  trendAt(lastGlobalIdx), adxAt(lastGlobalIdx), diAt(lastGlobalIdx),
+                  '', '', '', '', '', ''].join(','));
+  }
+}
+
+// ── 4. Write per-trade CSV + print summary ──────────────────────────────────
+writeFileSync(OUT_CSV_PATH, csvRows.join('\n') + '\n');
+printSummary({ stats, tpUsd: TP_USD, slUsd: SL_USD, btDates, version: META.version, tpPips: TP_PIPS, slPips: SL_PIPS });
+console.log(`📄  Trade CSV → ${OUT_CSV_PATH}`);
+
+// ── 5. Optionally append to strategy_log.csv ────────────────────────────────
+if (LOG_THIS_RUN) {
+  const s = summarise(stats, TP_USD, SL_USD);
+  const pct = x => x == null ? 'n/a' : (x * 100).toFixed(1) + '%';
+  appendStrategyLog(STRAT_LOG_PATH, {
+    version:               META.version,
+    date_tested:           new Date().toISOString().slice(0, 10),
+    strategy_id:           META.strategy_id,
+    win_rate:              pct(s.wr),
+    breakeven_wr:          pct(s.beWR),
+    description:           META.description,
+    changed_from_previous: META.changed_from_previous,
+    tp_pips:               TP_PIPS,
+    sl_pips:               SL_PIPS,
+    rr_ratio:              `1:${(SL_PIPS / TP_PIPS).toFixed(2)}`,
+    adx_filter:            META.adx_filter,
+    di_filter:             META.di_filter,
+    trend_filter:          META.trend_filter,
+    direction_filter:      META.direction_filter,
+    backtest_start:        btDates[0],
+    backtest_end:          btDates[btDates.length - 1],
+    trading_days:          btDates.length,
+    trades:                stats.trades,
+    wins:                  stats.wins,
+    losses:                stats.losses,
+    net_pnl:               (s.pnl >= 0 ? '+$' : '-$') + Math.abs(s.pnl),
+    notes:                 META.notes
+  });
+  snapshotTradesCsv(OUT_CSV_PATH, META.strategy_id, META.version);
+} else {
+  console.log(`ℹ️   No --version flag — skipping strategy_log.csv append + versioned snapshot.`);
+}

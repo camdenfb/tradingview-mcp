@@ -1,0 +1,7 @@
+date,day_of_week,d-2_trend,d-1_trend,recent_regime,days_since_trend,last_trend_dir,trend,adx,di_dir,trade,hour_of_bo,bo_body_pips,duration_hours,reversal_pips,result,notes
+2026-05-15,Fri,sideways,down,mixed,1,down,down,50.4,-,no trade,,,,,,regime=mixed (need range_bound) AND DST=1 (need 2-4)
+2026-05-18,Mon,down,down,trending_down,1,down,up,25,+,no trade,,,,,,regime=trending_down (need range_bound) AND DST=1 (need 2-4)
+2026-05-19,Tue,down,up,trending_down,1,up,down,35,-,no trade,,,,,,regime=trending_down (need range_bound) AND DST=1 (need 2-4)
+2026-05-20,Wed,up,down,trending_down,1,down,up,27.2,+,no trade,,,,,,regime=trending_down (need range_bound) AND DST=1 (need 2-4)
+2026-05-21,Thu,down,up,mixed,1,up,sideways,19.8,+,no trade,,,,,,regime=mixed (need range_bound) AND DST=1 (need 2-4)
+2026-05-22,Fri,up,sideways,mixed,2,up,sideways,15.5,-,no trade,,,,,,regime=mixed (need range_bound)

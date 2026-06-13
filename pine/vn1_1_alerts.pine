@@ -1,0 +1,235 @@
+// © Camilla Bontogon — XAU/USD H1 vn1.1 alerter
+// Strategy: S1n buys only + dynamic TP at closest unbreached daily body high
+// Alert format: "vn1.1 BUY 2503.45 TP 2543.45 SL 2483.45 h=13"
+//
+// vn1.1 7yr backtest (TP_MAX=3000, OPTIMIZED): 363 trades · 71.3% WR · +$6,688 · ~49 trades/year (~4/month)
+// Lower WR than vv8.0 (88.4%) but BIGGER winners (avg ~1,180 pip TP vs fixed 400).
+// Captures trend-continuation setups that vv8.0 filters out.
+//
+// Filters:
+//   1. Buys only (long BOs)
+//   2. TP distance to closest unbreached daily body high must be in [400, 3000] pips
+//   3. Max 1 buy per day
+
+//@version=5
+indicator("S1n vn1.1 — XAU/USD H1 Dynamic-TP Buy Alerts", overlay=true, max_lines_count=30, max_labels_count=30)
+
+// ════════════════════════════════════════════════════════════════════
+// CONSTANTS
+// ════════════════════════════════════════════════════════════════════
+SL_PRICE_DIST  = 20.00     // 2000 pips × $0.01/pip
+TP_MIN_PRICE   = 4.00      // 400 pips minimum TP distance
+TP_MAX_PRICE   = 30.00     // 3000 pips maximum (optimized via 7yr sweep, was 2000)
+LOOKBACK_DAYS  = 14        // how many daily body highs to search
+TINY_BODY      = 0.005     // skip dead H1 candles
+
+// ════════════════════════════════════════════════════════════════════
+// 1. PRIOR DAILY BODY HIGHS (d-1 through d-14)
+// ════════════════════════════════════════════════════════════════════
+// daily_body_high[k] = max(daily_open[k], daily_close[k])
+// We use the day's open/close as proxy for body (Pine doesn't have intraday H1 body extremes
+// natively — but daily open and close are the start and end of the daily body).
+
+// NOTE: This uses DAILY candle body extremes (open/close), not intraday H1 body extremes.
+// On most days these are essentially identical for trend purposes.
+
+f_dh(barsBack) =>
+    o = request.security(syminfo.tickerid, "D", open[barsBack],  lookahead = barmerge.lookahead_off)
+    c = request.security(syminfo.tickerid, "D", close[barsBack], lookahead = barmerge.lookahead_off)
+    math.max(o, c)
+
+dh1  = f_dh(1)
+dh2  = f_dh(2)
+dh3  = f_dh(3)
+dh4  = f_dh(4)
+dh5  = f_dh(5)
+dh6  = f_dh(6)
+dh7  = f_dh(7)
+dh8  = f_dh(8)
+dh9  = f_dh(9)
+dh10 = f_dh(10)
+dh11 = f_dh(11)
+dh12 = f_dh(12)
+dh13 = f_dh(13)
+dh14 = f_dh(14)
+
+// ════════════════════════════════════════════════════════════════════
+// 2. UNBREACHED CHECK
+// Level dh_k is "unbreached" if no later day (k' < k) had dh > dh_k.
+// For d-1: always unbreached (no days between).
+// For d-N: unbreached if max(dh_1 .. dh_{N-1}) ≤ dh_N.
+// ════════════════════════════════════════════════════════════════════
+ub1  = true
+ub2  = dh1 <= dh2
+ub3  = math.max(dh1, dh2) <= dh3
+ub4  = math.max(dh1, dh2, dh3) <= dh4
+ub5  = math.max(math.max(dh1, dh2, dh3), dh4) <= dh5
+ub6  = math.max(math.max(dh1, dh2, dh3), math.max(dh4, dh5)) <= dh6
+ub7  = math.max(math.max(dh1, dh2, dh3), math.max(dh4, dh5, dh6)) <= dh7
+ub8  = math.max(math.max(dh1, dh2, dh3, dh4), math.max(dh5, dh6, dh7)) <= dh8
+ub9  = math.max(math.max(dh1, dh2, dh3, dh4), math.max(dh5, dh6, dh7, dh8)) <= dh9
+ub10 = math.max(math.max(dh1, dh2, dh3, dh4, dh5), math.max(dh6, dh7, dh8, dh9)) <= dh10
+ub11 = math.max(math.max(dh1, dh2, dh3, dh4, dh5), math.max(dh6, dh7, dh8, dh9, dh10)) <= dh11
+ub12 = math.max(math.max(dh1, dh2, dh3, dh4, dh5, dh6), math.max(dh7, dh8, dh9, dh10, dh11)) <= dh12
+ub13 = math.max(math.max(dh1, dh2, dh3, dh4, dh5, dh6, dh7), math.max(dh8, dh9, dh10, dh11, dh12)) <= dh13
+ub14 = math.max(math.max(dh1, dh2, dh3, dh4, dh5, dh6, dh7), math.max(dh8, dh9, dh10, dh11, dh12, dh13)) <= dh14
+
+// ════════════════════════════════════════════════════════════════════
+// 3. PREV-DAY H1 BODY EXTREMES (S1 levels — same as other strategies)
+// ════════════════════════════════════════════════════════════════════
+isNewDay = ta.change(time("D")) != 0
+var float runningBodyHigh = na
+var float runningBodyLow  = na
+var float prevDayBodyHigh = na
+var float prevDayBodyLow  = na
+var float today00BodyHigh = na
+var float today00BodyLow  = na
+
+barBodyHigh = math.max(open, close)
+barBodyLow  = math.min(open, close)
+
+if isNewDay
+    prevDayBodyHigh := runningBodyHigh
+    prevDayBodyLow  := runningBodyLow
+    runningBodyHigh := barBodyHigh
+    runningBodyLow  := barBodyLow
+    today00BodyHigh := barBodyHigh
+    today00BodyLow  := barBodyLow
+else
+    runningBodyHigh := na(runningBodyHigh) ? barBodyHigh : math.max(runningBodyHigh, barBodyHigh)
+    runningBodyLow  := na(runningBodyLow)  ? barBodyLow  : math.min(runningBodyLow,  barBodyLow)
+
+resistance = math.max(nz(prevDayBodyHigh, barBodyHigh), nz(today00BodyHigh, barBodyHigh))
+support    = math.min(nz(prevDayBodyLow,  barBodyLow),  nz(today00BodyLow,  barBodyLow))
+
+// ════════════════════════════════════════════════════════════════════
+// 4. DAILY BUY BUDGET (max 1 buy per day)
+// ════════════════════════════════════════════════════════════════════
+var int boCount = 0
+if isNewDay
+    boCount := 0
+
+// ════════════════════════════════════════════════════════════════════
+// 5. BO DETECTION (long only)
+// ════════════════════════════════════════════════════════════════════
+bHigh = math.max(open, close)
+bLow  = math.min(open, close)
+bodyLen = bHigh - bLow
+
+mid = (bHigh + bLow) / 2
+isLongBO = bodyLen >= TINY_BODY and mid > resistance
+
+// ════════════════════════════════════════════════════════════════════
+// 6. FIND CLOSEST UNBREACHED LEVEL ABOVE CURRENT CLOSE (within 400-2000 pips)
+// ════════════════════════════════════════════════════════════════════
+entryPrice = close
+
+// Build candidate list: each pair (level, unbreached?). Filter to unbreached + above entry + distance in range.
+// Pick the closest in price (= lowest level above entry).
+
+f_candidate(level, isUnbreached) =>
+    valid = isUnbreached and level > entryPrice
+    dist = level - entryPrice
+    inRange = dist >= TP_MIN_PRICE and dist <= TP_MAX_PRICE
+    valid and inRange ? level : na
+
+c1  = f_candidate(dh1,  ub1)
+c2  = f_candidate(dh2,  ub2)
+c3  = f_candidate(dh3,  ub3)
+c4  = f_candidate(dh4,  ub4)
+c5  = f_candidate(dh5,  ub5)
+c6  = f_candidate(dh6,  ub6)
+c7  = f_candidate(dh7,  ub7)
+c8  = f_candidate(dh8,  ub8)
+c9  = f_candidate(dh9,  ub9)
+c10 = f_candidate(dh10, ub10)
+c11 = f_candidate(dh11, ub11)
+c12 = f_candidate(dh12, ub12)
+c13 = f_candidate(dh13, ub13)
+c14 = f_candidate(dh14, ub14)
+
+// Find the minimum (= closest above entry) — start with na, replace if candidate is valid and lower
+f_min(a, b) =>
+    na(a) ? b : (na(b) ? a : (a < b ? a : b))
+
+float bestLevel = na
+bestLevel := f_min(bestLevel, c1)
+bestLevel := f_min(bestLevel, c2)
+bestLevel := f_min(bestLevel, c3)
+bestLevel := f_min(bestLevel, c4)
+bestLevel := f_min(bestLevel, c5)
+bestLevel := f_min(bestLevel, c6)
+bestLevel := f_min(bestLevel, c7)
+bestLevel := f_min(bestLevel, c8)
+bestLevel := f_min(bestLevel, c9)
+bestLevel := f_min(bestLevel, c10)
+bestLevel := f_min(bestLevel, c11)
+bestLevel := f_min(bestLevel, c12)
+bestLevel := f_min(bestLevel, c13)
+bestLevel := f_min(bestLevel, c14)
+
+hasValidTP = not na(bestLevel)
+
+// ════════════════════════════════════════════════════════════════════
+// 7. APPLY VN1.1 FILTERS  (long BO + valid TP target + budget ok)
+// ════════════════════════════════════════════════════════════════════
+budgetOk = boCount < 1
+allFiltersPass = isLongBO and hasValidTP and budgetOk
+
+// ════════════════════════════════════════════════════════════════════
+// 8. ENTRY / TP / SL
+// ════════════════════════════════════════════════════════════════════
+tpPrice = bestLevel    // dynamic TP at the chosen daily body high
+slPrice = entryPrice - SL_PRICE_DIST
+
+// ════════════════════════════════════════════════════════════════════
+// 9. FIRE ALERT
+// ════════════════════════════════════════════════════════════════════
+signalBuy = barstate.isconfirmed and allFiltersPass
+
+if signalBuy
+    boCount := boCount + 1
+
+fmtPrice(p) => str.tostring(p, format.mintick)
+boHourUtc  = hour(time, "UTC")
+
+if signalBuy
+    msg = "vn1.1 BUY " + fmtPrice(entryPrice) + " TP " + fmtPrice(tpPrice) + " SL " + fmtPrice(slPrice) + " h=" + str.tostring(boHourUtc)
+    alert(msg, alert.freq_once_per_bar_close)
+
+// ════════════════════════════════════════════════════════════════════
+// 10. VISUAL
+// ════════════════════════════════════════════════════════════════════
+plot(resistance, "Resistance (prev-day body high)", color=color.new(color.red,  60), linewidth=1)
+plot(support,    "Support (prev-day body low)",     color=color.new(color.green,60), linewidth=1)
+
+// Dynamic TP target as a dashed line above current price
+plot(hasValidTP ? bestLevel : na, "Dynamic TP target", color=color.new(color.aqua, 30), linewidth=2, style=plot.style_circles)
+
+plotshape(signalBuy, title="BUY signal", location=location.belowbar, style=shape.triangleup, color=color.green, size=size.small)
+
+// Informational shapes
+plotshape(barstate.isconfirmed and isLongBO and not hasValidTP, title="(long BO skipped — no valid TP target)", location=location.belowbar, style=shape.triangleup, color=color.new(color.orange, 60), size=size.tiny)
+plotshape(barstate.isconfirmed and bodyLen >= TINY_BODY and mid < support, title="(short BO seen — buys only)", location=location.abovebar, style=shape.triangledown, color=color.new(color.gray, 70), size=size.tiny)
+
+// ════════════════════════════════════════════════════════════════════
+// 11. STATUS TABLE
+// ════════════════════════════════════════════════════════════════════
+var table statusTable = table.new(position.top_right, 2, 8, bgcolor=color.new(color.black, 80), border_width=1)
+if barstate.islast
+    table.cell(statusTable, 0, 0, "vn1.1",            text_color=color.white, bgcolor=color.new(color.navy, 50))
+    table.cell(statusTable, 1, 0, "dynamic TP",       text_color=color.white, bgcolor=color.new(color.navy, 50))
+    table.cell(statusTable, 0, 1, "Resistance",       text_color=color.gray)
+    table.cell(statusTable, 1, 1, fmtPrice(resistance), text_color=color.red)
+    table.cell(statusTable, 0, 2, "Support",          text_color=color.gray)
+    table.cell(statusTable, 1, 2, fmtPrice(support),  text_color=color.green)
+    table.cell(statusTable, 0, 3, "TP target",        text_color=color.gray)
+    table.cell(statusTable, 1, 3, hasValidTP ? fmtPrice(bestLevel) : "(none in range)", text_color = hasValidTP ? color.aqua : color.orange)
+    table.cell(statusTable, 0, 4, "TP distance",      text_color=color.gray)
+    table.cell(statusTable, 1, 4, hasValidTP ? str.tostring(math.round((bestLevel - entryPrice) / 0.01)) + " pips" : "—", text_color=color.white)
+    table.cell(statusTable, 0, 5, "current close",    text_color=color.gray)
+    table.cell(statusTable, 1, 5, fmtPrice(entryPrice), text_color=color.white)
+    table.cell(statusTable, 0, 6, "filter",           text_color=color.gray)
+    table.cell(statusTable, 1, 6, hasValidTP ? "✓ TP found" : "✗ no target", text_color = hasValidTP ? color.lime : color.orange)
+    table.cell(statusTable, 0, 7, "Day buy count",    text_color=color.gray)
+    table.cell(statusTable, 1, 7, str.tostring(boCount) + "/1", text_color=color.white)

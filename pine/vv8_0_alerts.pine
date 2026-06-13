@@ -1,0 +1,174 @@
+// © Camilla Bontogon — XAU/USD H1 vv8.0 alerter
+// Strategy: BUYS + d-1=sideways + (d-2≠up OR regime=range_bound)
+// Alert format: "vv8.0 BUY 2503.45 TP 2543.45 SL 2483.45 h=13"
+//
+// vv8.0 7yr backtest: 388 trades · 88.4% WR · +$4,720 · ~52 trades/year (~4-5/month)
+// Highest-P&L buy strategy in library.
+//
+// The "rescue" rule:
+//   • Always take buys when d-1=sideways AND d-2 ∈ {sideways, down}
+//   • Also take buys when d-1=sideways AND d-2=up IF the 5-day regime is range_bound
+//   • Skip buys when d-1≠sideways, or when d-2=up AND regime ∈ {mixed, trend↑, trend↓}
+
+//@version=5
+indicator("S1 vv8.0 — XAU/USD H1 Buy Alerts (rescue rule)", overlay=true, max_lines_count=20, max_labels_count=30)
+
+// ════════════════════════════════════════════════════════════════════
+// CONSTANTS
+// ════════════════════════════════════════════════════════════════════
+TP_PRICE_DIST = 4.00      // 400 pips × $0.01/pip
+SL_PRICE_DIST = 20.00     // 2000 pips × $0.01/pip
+ATR_MULT      = 0.75      // body must exceed ATR_MULT × ATR20 of body sizes
+ATR_WINDOW    = 20        // rolling window
+TINY_BODY     = 0.005     // skip dead H1 candles
+
+// ════════════════════════════════════════════════════════════════════
+// 1. DAILY ATR-ADAPTIVE BODY LABEL  (helper)
+// ════════════════════════════════════════════════════════════════════
+get_daily_label() =>
+    body_pct = (close - open) / open
+    atr20    = ta.sma(math.abs(body_pct), ATR_WINDOW)
+    threshold = ATR_MULT * atr20
+    body_pct > threshold ? "up" : body_pct < -threshold ? "down" : "sideways"
+
+// d-1 through d-5 daily labels (for regime + d-1/d-2 checks)
+d1L = request.security(syminfo.tickerid, "D", get_daily_label()[1], lookahead = barmerge.lookahead_off)
+d2L = request.security(syminfo.tickerid, "D", get_daily_label()[2], lookahead = barmerge.lookahead_off)
+d3L = request.security(syminfo.tickerid, "D", get_daily_label()[3], lookahead = barmerge.lookahead_off)
+d4L = request.security(syminfo.tickerid, "D", get_daily_label()[4], lookahead = barmerge.lookahead_off)
+d5L = request.security(syminfo.tickerid, "D", get_daily_label()[5], lookahead = barmerge.lookahead_off)
+
+// ════════════════════════════════════════════════════════════════════
+// 2. RECENT REGIME  (5-day classifier on d-1..d-5)
+// ════════════════════════════════════════════════════════════════════
+upCount = (d1L=="up"?1:0) + (d2L=="up"?1:0) + (d3L=="up"?1:0) + (d4L=="up"?1:0) + (d5L=="up"?1:0)
+dnCount = (d1L=="down"?1:0) + (d2L=="down"?1:0) + (d3L=="down"?1:0) + (d4L=="down"?1:0) + (d5L=="down"?1:0)
+sdCount = (d1L=="sideways"?1:0) + (d2L=="sideways"?1:0) + (d3L=="sideways"?1:0) + (d4L=="sideways"?1:0) + (d5L=="sideways"?1:0)
+
+regime =
+   (upCount >= 3 and dnCount <= 1) ? "trending_up" :
+   (dnCount >= 3 and upCount <= 1) ? "trending_down" :
+   (sdCount >= 3) ? "range_bound" : "mixed"
+
+// ════════════════════════════════════════════════════════════════════
+// 3. PREV-DAY H1 BODY EXTREMES (intraday body high/low across all H1 bars)
+// ════════════════════════════════════════════════════════════════════
+isNewDay = ta.change(time("D")) != 0
+var float runningBodyHigh = na
+var float runningBodyLow  = na
+var float prevDayBodyHigh = na
+var float prevDayBodyLow  = na
+var float today00BodyHigh = na
+var float today00BodyLow  = na
+
+barBodyHigh = math.max(open, close)
+barBodyLow  = math.min(open, close)
+
+if isNewDay
+    prevDayBodyHigh := runningBodyHigh
+    prevDayBodyLow  := runningBodyLow
+    runningBodyHigh := barBodyHigh
+    runningBodyLow  := barBodyLow
+    today00BodyHigh := barBodyHigh
+    today00BodyLow  := barBodyLow
+else
+    runningBodyHigh := na(runningBodyHigh) ? barBodyHigh : math.max(runningBodyHigh, barBodyHigh)
+    runningBodyLow  := na(runningBodyLow)  ? barBodyLow  : math.min(runningBodyLow,  barBodyLow)
+
+resistance = math.max(nz(prevDayBodyHigh, barBodyHigh), nz(today00BodyHigh, barBodyHigh))
+support    = math.min(nz(prevDayBodyLow,  barBodyLow),  nz(today00BodyLow,  barBodyLow))
+
+// ════════════════════════════════════════════════════════════════════
+// 4. DAILY BUY BUDGET (max 1 buy per day)
+// ════════════════════════════════════════════════════════════════════
+var int boCount = 0
+if isNewDay
+    boCount := 0
+
+// ════════════════════════════════════════════════════════════════════
+// 5. BO DETECTION
+// ════════════════════════════════════════════════════════════════════
+bHigh = math.max(open, close)
+bLow  = math.min(open, close)
+bodyLen = bHigh - bLow
+
+mid = (bHigh + bLow) / 2
+boDir = ""
+if bodyLen >= TINY_BODY
+    if mid > resistance
+        boDir := "long"
+    else if mid < support
+        boDir := "short"
+
+// ════════════════════════════════════════════════════════════════════
+// 6. APPLY VV8.0 FILTER  (the rescue rule)
+// ════════════════════════════════════════════════════════════════════
+// d-1 must be sideways
+// AND (d-2 ≠ up OR regime = range_bound)
+d1Ok       = d1L == "sideways"
+d2OrRegime = (d2L != "up") or (regime == "range_bound")
+dirOk      = boDir == "long"
+budgetOk   = boCount < 1
+
+allFiltersPass = dirOk and d1Ok and d2OrRegime and budgetOk
+
+// ════════════════════════════════════════════════════════════════════
+// 7. ENTRY / TP / SL
+// ════════════════════════════════════════════════════════════════════
+entryPrice = close
+tpPrice    = entryPrice + TP_PRICE_DIST
+slPrice    = entryPrice - SL_PRICE_DIST
+
+// ════════════════════════════════════════════════════════════════════
+// 8. FIRE ALERT
+// ════════════════════════════════════════════════════════════════════
+signalBuy = barstate.isconfirmed and allFiltersPass
+
+if signalBuy
+    boCount := boCount + 1
+
+fmtPrice(p) => str.tostring(p, format.mintick)
+boHourUtc  = hour(time, "UTC")
+
+if signalBuy
+    msg = "vv8.0 BUY " + fmtPrice(entryPrice) + " TP " + fmtPrice(tpPrice) + " SL " + fmtPrice(slPrice) + " h=" + str.tostring(boHourUtc)
+    alert(msg, alert.freq_once_per_bar_close)
+
+// ════════════════════════════════════════════════════════════════════
+// 9. VISUAL
+// ════════════════════════════════════════════════════════════════════
+plot(resistance, "Resistance (prev-day body high)", color=color.new(color.red,  60), linewidth=1)
+plot(support,    "Support (prev-day body low)",     color=color.new(color.green,60), linewidth=1)
+
+plotshape(signalBuy, title="BUY signal", location=location.belowbar, style=shape.triangleup, color=color.green, size=size.small)
+
+// Informational: long BO seen but filtered out (different reasons)
+longBlockedD1 = barstate.isconfirmed and boDir == "long" and not d1Ok
+longBlockedD2reg = barstate.isconfirmed and boDir == "long" and d1Ok and not d2OrRegime
+plotshape(longBlockedD1, title="(long BO skipped — d-1≠sideways)", location=location.belowbar, style=shape.triangleup, color=color.new(color.orange, 60), size=size.tiny)
+plotshape(longBlockedD2reg, title="(long BO skipped — d-2=up AND regime≠range)", location=location.belowbar, style=shape.triangleup, color=color.new(color.yellow, 60), size=size.tiny)
+
+// Short BO seen — buys only, just informational
+plotshape(barstate.isconfirmed and boDir == "short", title="(short BO seen — buys only)", location=location.abovebar, style=shape.triangledown, color=color.new(color.gray, 70), size=size.tiny)
+
+// ════════════════════════════════════════════════════════════════════
+// 10. STATUS TABLE
+// ════════════════════════════════════════════════════════════════════
+var table statusTable = table.new(position.top_right, 2, 8, bgcolor=color.new(color.black, 80), border_width=1)
+if barstate.islast
+    table.cell(statusTable, 0, 0, "vv8.0",           text_color=color.white, bgcolor=color.new(color.teal, 50))
+    table.cell(statusTable, 1, 0, "rescue rule",     text_color=color.white, bgcolor=color.new(color.teal, 50))
+    table.cell(statusTable, 0, 1, "d-1 trend",       text_color=color.gray)
+    table.cell(statusTable, 1, 1, d1L,               text_color = d1Ok ? color.lime : color.orange)
+    table.cell(statusTable, 0, 2, "d-2 trend",       text_color=color.gray)
+    table.cell(statusTable, 1, 2, d2L,               text_color = (d2L != "up") ? color.lime : (regime == "range_bound" ? color.aqua : color.orange))
+    table.cell(statusTable, 0, 3, "recent_regime",   text_color=color.gray)
+    table.cell(statusTable, 1, 3, regime,            text_color = regime == "range_bound" ? color.lime : color.white)
+    table.cell(statusTable, 0, 4, "filter pass?",    text_color=color.gray)
+    table.cell(statusTable, 1, 4, (d1Ok and d2OrRegime) ? "✓ buy-armed" : "✗ blocked", text_color = (d1Ok and d2OrRegime) ? color.lime : color.orange)
+    table.cell(statusTable, 0, 5, "Resistance",      text_color=color.gray)
+    table.cell(statusTable, 1, 5, fmtPrice(resistance), text_color=color.red)
+    table.cell(statusTable, 0, 6, "Support",         text_color=color.gray)
+    table.cell(statusTable, 1, 6, fmtPrice(support),    text_color=color.green)
+    table.cell(statusTable, 0, 7, "Day buy count",   text_color=color.gray)
+    table.cell(statusTable, 1, 7, str.tostring(boCount) + "/1", text_color=color.white)

@@ -45,8 +45,8 @@ export async function drawShape({ shape, point, point2, overrides: overridesRaw,
 }
 
 export async function listDrawings() {
-  const apiPath = await getChartApi();
-  const shapes = await evaluate(`
+  const apiPath = await _getChartApi();
+  const shapes = await _evaluate(`
     (function() {
       var api = ${apiPath};
       var all = api.getAllShapes();
@@ -57,8 +57,8 @@ export async function listDrawings() {
 }
 
 export async function getProperties({ entity_id }) {
-  const apiPath = await getChartApi();
-  const result = await evaluate(`
+  const apiPath = await _getChartApi();
+  const result = await _evaluate(`
     (function() {
       var api = ${apiPath};
       var eid = ${safeString(entity_id)};
@@ -86,8 +86,8 @@ export async function getProperties({ entity_id }) {
 }
 
 export async function removeOne({ entity_id }) {
-  const apiPath = await getChartApi();
-  const result = await evaluate(`
+  const apiPath = await _getChartApi();
+  const result = await _evaluate(`
     (function() {
       var api = ${apiPath};
       var eid = ${safeString(entity_id)};
@@ -107,7 +107,73 @@ export async function removeOne({ entity_id }) {
 }
 
 export async function clearAll() {
-  const apiPath = await getChartApi();
-  await evaluate(`${apiPath}.removeAllShapes()`);
+  const apiPath = await _getChartApi();
+  await _evaluate(`${apiPath}.removeAllShapes()`);
   return { success: true, action: 'all_shapes_removed' };
+}
+
+/**
+ * Batched draw: take an array of shape specs and create them all inside a
+ * single page-side loop, sent in ONE CDP evaluate() call.
+ *
+ * Each spec: { shape, point: {time, price}, point2?: {time, price}, overrides?, text? }
+ *
+ * No 200ms sleep, no before/after getAllShapes() — fire-and-forget. Returns
+ * a summary of how many were drawn vs requested.
+ */
+export async function drawShapesBatch(specs) {
+  if (!Array.isArray(specs) || specs.length === 0) {
+    return { success: true, drawn: 0, total: 0 };
+  }
+  const apiPath = await _getChartApi();
+
+  // Serialize each spec as a small JS literal. Times/prices are inlined as
+  // numeric literals (no JSON parsing inside the page), overrides/text are
+  // JSON-stringified.
+  const items = specs.map(s => {
+    const o = s.overrides ? (typeof s.overrides === 'string' ? s.overrides : JSON.stringify(s.overrides)) : '{}';
+    const t = s.text ? JSON.stringify(s.text) : '""';
+    if (s.point2) {
+      const p1t = requireFinite(s.point.time,  'point.time');
+      const p1p = requireFinite(s.point.price, 'point.price');
+      const p2t = requireFinite(s.point2.time, 'point2.time');
+      const p2p = requireFinite(s.point2.price,'point2.price');
+      return `{k:1,a:${p1t},b:${p1p},c:${p2t},d:${p2p},s:${safeString(s.shape)},o:${o},x:${t}}`;
+    } else {
+      const p1t = requireFinite(s.point.time,  'point.time');
+      const p1p = requireFinite(s.point.price, 'point.price');
+      return `{k:0,a:${p1t},b:${p1p},s:${safeString(s.shape)},o:${o},x:${t}}`;
+    }
+  }).join(',');
+
+  const script = `
+    (function() {
+      var api = ${apiPath};
+      var defs = [${items}];
+      var drawn = 0, errors = [];
+      for (var i = 0; i < defs.length; i++) {
+        var d = defs[i];
+        try {
+          if (d.k === 1) {
+            api.createMultipointShape(
+              [{ time: d.a, price: d.b }, { time: d.c, price: d.d }],
+              { shape: d.s, overrides: d.o, text: d.x }
+            );
+          } else {
+            api.createShape(
+              { time: d.a, price: d.b },
+              { shape: d.s, overrides: d.o, text: d.x }
+            );
+          }
+          drawn++;
+        } catch(e) {
+          if (errors.length < 5) errors.push({ i: i, msg: String(e && e.message || e) });
+        }
+      }
+      return { drawn: drawn, total: defs.length, errors: errors };
+    })()
+  `;
+
+  const result = await _evaluate(script);
+  return { success: true, ...(result || {}) };
 }
